@@ -1,8 +1,14 @@
 import { Injectable } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { BehaviorSubject, Observable, of } from 'rxjs';
-import { catchError, map, tap } from 'rxjs/operators';
-import { SnackBarService, SnackBarConfig, SnackType } from 'kubeflow';
+import { BehaviorSubject, Observable, Subscription, of } from 'rxjs';
+import { catchError, map, switchMap, take, tap } from 'rxjs/operators';
+import {
+  DashboardState,
+  NamespaceService,
+  SnackBarConfig,
+  SnackBarService,
+  SnackType,
+} from 'kubeflow';
 
 export interface MWANamespaceConfig {
   namespaces: string[];
@@ -20,8 +26,13 @@ export class MWANamespaceService {
   );
   private _selectedNamespace$ = new BehaviorSubject<string>('');
   private _isInitialized = false;
+  private _kubeflowNsSub = new Subscription();
 
-  constructor(private http: HttpClient, private snack: SnackBarService) {}
+  constructor(
+    private http: HttpClient,
+    private snack: SnackBarService,
+    private kubeflowNs: NamespaceService,
+  ) {}
 
   /**
    * Handle HTTP errors
@@ -127,14 +138,36 @@ export class MWANamespaceService {
   }
 
   /**
-   * Initialize the service and return the selected namespace observable
-   * This is the main method that components should use
+   * Initialize the service and return the selected namespace observable.
+   * In Kubeflow mode (dashboard connected), the namespace is controlled by
+   * the Kubeflow central dashboard via NamespaceService.
+   * In standalone mode (dashboard disconnected), available namespaces are
+   * fetched from the backend /api/config/namespaces endpoint.
    */
   public initialize(): Observable<string> {
-    return this.getNamespaceConfig().pipe(
-      map(config => {
-        // Return the auto-selected namespace or empty string
-        return config.autoSelectedNamespace || this._selectedNamespace$.value;
+    if (this._isInitialized) {
+      return of(this._selectedNamespace$.value);
+    }
+
+    return this.kubeflowNs.dashboardConnected$.pipe(
+      take(1),
+      switchMap(state => {
+        this._isInitialized = true;
+
+        if (state !== DashboardState.Disconnected) {
+          // Kubeflow mode: forward namespace changes from the Kubeflow dashboard
+          this._kubeflowNsSub = this.kubeflowNs
+            .getSelectedNamespace()
+            .subscribe(ns => this._selectedNamespace$.next(ns));
+          return this.kubeflowNs.getSelectedNamespace().pipe(take(1));
+        }
+
+        // Standalone mode: fetch available namespaces from the backend
+        return this.getNamespaceConfig().pipe(
+          map(
+            config => config.autoSelectedNamespace || this._selectedNamespace$.value,
+          ),
+        );
       }),
     );
   }
@@ -143,6 +176,7 @@ export class MWANamespaceService {
    * Reset the service state (useful for testing)
    */
   public reset(): void {
+    this._kubeflowNsSub.unsubscribe();
     this._namespaceConfig$.next(null);
     this._selectedNamespace$.next('');
     this._isInitialized = false;
